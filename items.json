@@ -1,12 +1,42 @@
 [
-  "iphone4",
-  "iphone4",
-  "Android14",
-  "Android15",
-  "Andorid16",
-  "test-device-1795689810",
-  "test-device-1795692703",
-  "test-device-1795692806",
-  "test-device-1795697225",
-  "test-device-1795697949"
+  {
+    "name": "iphone4",
+    "date_added": "17.11.2026",
+    "details": ""
+  },
+  {
+    "name": "Android14",
+    "date_added": "17.11.2026",
+    "details": ""
+  },
+  {
+    "name": "Android15",
+    "date_added": "17.11.2026",
+    "details": ""
+  },
+  {
+    "name": "Andorid16",
+    "date_added": "17.11.2026",
+    "details": ""
+  },
+  {
+    "name": "test-device-1795692806",
+    "date_added": "17.11.2026",
+    "details": ""
+  },
+  {
+    "name": "test-device-1795697225",
+    "date_added": "17.11.2026",
+    "details": ""
+  },
+  {
+    "name": "test-device-1795697949",
+    "date_added": "17.11.2026",
+    "details": ""
+  },
+  {
+    "name": "Iphone18",
+    "date_added": "17.11.2026",
+    "details": "IPhone18 - Date added 29.11.2026"
+  }
 ]
