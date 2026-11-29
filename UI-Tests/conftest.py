@@ -3,12 +3,14 @@ Shared setup for the UI tests. pytest loads this file automatically.
 
 It gives you:
   1. a `check` fixture: records each check as  criteria | expected | actual | result
+     a `credentials` fixture: the user name + password the tests log in with
   2. our own HTML report at the end of the run:
         Environment -> Summary (totals + run time) -> Filters -> All checks table
   3. opens the report in Chrome when the run ends
 """
 import ast
 import inspect
+import os
 import platform
 import subprocess
 import sys
@@ -26,7 +28,30 @@ REPORTS_DIR = Path.home() / "pytest-reports"
 
 ALL_CHECKS = []      # every check from every test, in run order
 TEST_RESULTS = {}    # test name -> "passed" / "failed" / "skipped"
+SCENARIOS = {}       # test name -> one-line description (the test's docstring)
 RUN = {}             # start time, report path
+
+
+# ---------------------------------------------------------------------------
+# Login details for the tests
+#   1st choice: environment variables UI_USER and UI_PASS
+#   2nd choice: the first user in the app's user.txt (one folder up from UI-Tests)
+# ---------------------------------------------------------------------------
+USERS_FILE = Path(__file__).parent.parent / "user.txt"
+
+
+@pytest.fixture(scope="session")
+def credentials():
+    user, password = os.getenv("UI_USER"), os.getenv("UI_PASS")
+    if user and password:
+        return user, password
+    if USERS_FILE.exists():
+        for line in USERS_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and ":" in line:
+                user, password = line.split(":", 1)
+                return user.strip(), password.strip()
+    pytest.skip("No login details: set UI_USER and UI_PASS, or add a user to user.txt")
 
 
 # ---------------------------------------------------------------------------
@@ -82,6 +107,9 @@ def pytest_runtest_makereport(item, call):
     outcome = yield
     report = outcome.get_result()
     test = item.name.replace("[chromium]", "")
+    # The test's docstring (first line) is shown under its name in the report
+    doc = (item.function.__doc__ or "").strip().splitlines()
+    SCENARIOS[test] = doc[0].strip() if doc else ""
 
     # A skipped test - record it so it doesn't vanish from the report
     if report.skipped:
@@ -226,7 +254,9 @@ def _build_html(duration):
         actual = repr(c["actual"]) if c["mode"] else str(c["actual"])
         rows.append(
             f'<tr data-status="{status}" data-test="{escape(c["test"])}">'
-            f"<td>{escape(c['test'])}</td>"
+            f"<td>{escape(c['test'])}"
+            + (f'<div class="scenario">{escape(SCENARIOS.get(c["test"], ""))}</div>' if SCENARIOS.get(c["test"]) else "")
+            + "</td>"
             f"<td>{escape(str(c['criteria']))}</td>"
             f"<td><code>{escape(c['code'])}</code></td>"
             f"<td>{escape(c['mode'])}</td>"
@@ -285,6 +315,7 @@ REPORT_CSS = """
   .checks { width: 100%; }
   .checks thead th { background: #f3f4f6; position: sticky; top: 0; }
   code { font-size: 12px; color: #4b5563; }
+  .scenario { font-size: 12px; color: #6b7280; margin-top: 3px; }
   .cards { display: flex; gap: 12px; flex-wrap: wrap; }
   .card { background: white; border: 1px solid #e5e7eb; border-radius: 10px; padding: 14px 20px;
           min-width: 170px; font-size: 13px; color: #6b7280; }
