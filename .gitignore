@@ -1,0 +1,6 @@
+# Never commit passwords
+user.txt
+
+# Python / PyCharm local files
+venv/
+__pycache__/
