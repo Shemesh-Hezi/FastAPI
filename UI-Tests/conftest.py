@@ -1,12 +1,14 @@
 """
-Shared setup for the UI tests. pytest loads this file automatically.
+Shared setup for the regression tests (UI + BE). pytest loads this file automatically.
 
 It gives you:
   1. a `check` fixture: records each check as  criteria | expected | actual | result
      a `credentials` fixture: the user name + password the tests log in with
-  2. our own HTML report at the end of the run:
-        Environment -> Summary (totals + run time) -> Filters -> All checks table
-  3. opens the report in Chrome when the run ends
+  2. two markers to sort the tests:  @pytest.mark.ui  and  @pytest.mark.be
+     (run one group only with:  pytest -m ui   or   pytest -m be)
+  3. our own HTML report at the end of the run, split into UI and BE:
+        Environment -> Summary UI / Summary BE -> Filters -> UI checks / BE checks
+  4. opens the report in Chrome when the run ends
 """
 import ast
 import inspect
@@ -29,6 +31,9 @@ REPORTS_DIR = Path.home() / "pytest-reports"
 ALL_CHECKS = []      # every check from every test, in run order
 TEST_RESULTS = {}    # test name -> "passed" / "failed" / "skipped"
 SCENARIOS = {}       # test name -> one-line description (the test's docstring)
+SECTIONS = {}        # test name -> "UI" / "BE" (from the test's marker)
+SECTION_TIME = {}    # "UI" / "BE" -> seconds spent running that section's tests
+SECTION_ORDER = ["UI", "BE", "Other"]
 RUN = {}             # start time, report path
 
 
@@ -97,6 +102,20 @@ def _call_source(filename, line_no):
 # ---------------------------------------------------------------------------
 # Collect results while the tests run
 # ---------------------------------------------------------------------------
+def pytest_configure(config):
+    """Register our markers, so pytest knows them (and doesn't warn)."""
+    config.addinivalue_line("markers", "ui: UI test - drives the browser")
+    config.addinivalue_line("markers", "be: BE test - calls the server API directly, no browser")
+
+
+def _section(item):
+    if item.get_closest_marker("ui"):
+        return "UI"
+    if item.get_closest_marker("be"):
+        return "BE"
+    return "Other"
+
+
 def pytest_sessionstart(session):
     RUN["start"] = time.time()
     RUN["started_at"] = datetime.now()
@@ -110,6 +129,8 @@ def pytest_runtest_makereport(item, call):
     # The test's docstring (first line) is shown under its name in the report
     doc = (item.function.__doc__ or "").strip().splitlines()
     SCENARIOS[test] = doc[0].strip() if doc else ""
+    section = SECTIONS[test] = _section(item)
+    SECTION_TIME[section] = SECTION_TIME.get(section, 0) + report.duration   # setup + call + teardown
 
     # A skipped test - record it so it doesn't vanish from the report
     if report.skipped:
@@ -166,7 +187,7 @@ def pytest_sessionfinish(session):
     duration = time.time() - RUN.get("start", time.time())
     REPORTS_DIR.mkdir(exist_ok=True)
     stamp = RUN["started_at"].strftime("%Y-%m-%d_%H-%M-%S")
-    report_file = REPORTS_DIR / f"ui-report_{stamp}.html"
+    report_file = REPORTS_DIR / f"regression-report_{stamp}.html"
     report_file.write_text(_build_html(duration), encoding="utf-8")
     RUN["report_file"] = report_file
 
@@ -213,15 +234,37 @@ def _status(c):
     return "skipped", "SKIP"
 
 
-def _build_html(duration):
-    results = list(TEST_RESULTS.values())
-    t_passed, t_failed, t_skipped = (results.count(s) for s in ("passed", "failed", "skipped"))
-    statuses = [_status(c)[0] for c in ALL_CHECKS]
-    c_passed, c_failed, c_skipped = (statuses.count(s) for s in ("passed", "failed", "skipped"))
+def _counts(p, f, sk):
+    text = f'<span class="passed">{p} passed</span> &middot; <span class="failed">{f} failed</span>'
+    return text + (f' &middot; <span class="skipped">{sk} skipped</span>' if sk else "")
 
-    def counts(p, f, s):
-        text = f'<span class="passed">{p} passed</span> &middot; <span class="failed">{f} failed</span>'
-        return text + (f' &middot; <span class="skipped">{s} skipped</span>' if s else "")
+
+def _check_row(c):
+    status, label = _status(c)
+    expected = repr(c["expected"]) if c["mode"] else str(c["expected"])
+    actual = repr(c["actual"]) if c["mode"] else str(c["actual"])
+    scenario = SCENARIOS.get(c["test"], "")
+    return (
+        f'<tr data-status="{status}" data-test="{escape(c["test"])}">'
+        f"<td>{escape(c['test'])}"
+        + (f'<div class="scenario">{escape(scenario)}</div>' if scenario else "")
+        + "</td>"
+        f"<td>{escape(str(c['criteria']))}</td>"
+        f"<td><code>{escape(c['code'])}</code></td>"
+        f"<td>{escape(c['mode'])}</td>"
+        f"<td>{escape(expected)}</td>"
+        f"<td>{escape(actual)}</td>"
+        f'<td class="res {status}">{label}</td></tr>'
+    )
+
+
+def _build_html(duration):
+    sections = [s for s in SECTION_ORDER if s in SECTIONS.values()]
+    tests_in = {sec: [t for t in TEST_RESULTS if SECTIONS.get(t) == sec] for sec in sections}
+    checks_in = {sec: [c for c in ALL_CHECKS if SECTIONS.get(c["test"]) == sec] for sec in sections}
+
+    all_failed = list(TEST_RESULTS.values()).count("failed")
+    overall, overall_cls = ("PASSED", "passed") if all_failed == 0 else ("FAILED", "failed")
 
     # --- 1. Environment ---
     env = {
@@ -230,12 +273,32 @@ def _build_html(duration):
         "Platform": f"{platform.system()} {platform.release()}",
         "pytest": _pkg("pytest"),
         "Playwright": _pkg("playwright"),
-        "Browser": "Chromium",
+        "Browser": "Chromium (UI tests only)",
         "Command": "pytest " + " ".join(sys.argv[1:]),
     }
     env_rows = "".join(f"<tr><th>{escape(k)}</th><td>{escape(v)}</td></tr>" for k, v in env.items())
 
-    # --- 3. Filter checkboxes (Skipped only appears if something was skipped) ---
+    # --- 2. Summary: one block per section ---
+    summary_blocks = []
+    for sec in sections:
+        results = [TEST_RESULTS[t] for t in tests_in[sec]]
+        statuses = [_status(c)[0] for c in checks_in[sec]]
+        sec_badge = "failed" if "failed" in results else "passed"
+        summary_blocks.append(f"""
+    <div class="summary-block">
+      <h3>Summary {sec} <span class="badge {sec_badge}">{sec_badge.upper()}</span></h3>
+      <div class="cards">
+        <div class="card"><div class="big">{len(results)}</div>tests
+          <div class="sub">{_counts(*(results.count(x) for x in ("passed", "failed", "skipped")))}</div></div>
+        <div class="card"><div class="big">{len(statuses)}</div>checks
+          <div class="sub">{_counts(*(statuses.count(x) for x in ("passed", "failed", "skipped")))}</div></div>
+        <div class="card"><div class="big">{_fmt_time(SECTION_TIME.get(sec, 0))}</div>{sec} run time</div>
+      </div>
+    </div>""")
+
+    # --- 3. Filters (work on both sections) ---
+    statuses = [_status(c)[0] for c in ALL_CHECKS]
+    c_passed, c_failed, c_skipped = (statuses.count(x) for x in ("passed", "failed", "skipped"))
     boxes = [("passed", "Passed", c_passed), ("failed", "Failed", c_failed)]
     if c_skipped:
         boxes.append(("skipped", "Skipped", c_skipped))
@@ -244,45 +307,38 @@ def _build_html(duration):
         f'<span class="{v}">{label} ({n})</span></label>'
         for v, label, n in boxes
     )
-    test_options = "".join(f'<option value="{escape(t)}">{escape(t)}</option>' for t in TEST_RESULTS)
+    test_options = "".join(
+        f'<optgroup label="{sec}">'
+        + "".join(f'<option value="{escape(t)}">{escape(t)}</option>' for t in tests_in[sec])
+        + "</optgroup>"
+        for sec in sections
+    )
 
-    # --- 4. The checks table ---
-    rows = []
-    for c in ALL_CHECKS:
-        status, label = _status(c)
-        expected = repr(c["expected"]) if c["mode"] else str(c["expected"])
-        actual = repr(c["actual"]) if c["mode"] else str(c["actual"])
-        rows.append(
-            f'<tr data-status="{status}" data-test="{escape(c["test"])}">'
-            f"<td>{escape(c['test'])}"
-            + (f'<div class="scenario">{escape(SCENARIOS.get(c["test"], ""))}</div>' if SCENARIOS.get(c["test"]) else "")
-            + "</td>"
-            f"<td>{escape(str(c['criteria']))}</td>"
-            f"<td><code>{escape(c['code'])}</code></td>"
-            f"<td>{escape(c['mode'])}</td>"
-            f"<td>{escape(expected)}</td>"
-            f"<td>{escape(actual)}</td>"
-            f'<td class="res {status}">{label}</td></tr>'
-        )
-
-    overall, overall_cls = ("PASSED", "passed") if t_failed == 0 else ("FAILED", "failed")
+    # --- 4. One checks table per section ---
+    tables = []
+    for sec in sections:
+        rows = "".join(_check_row(c) for c in checks_in[sec])
+        tables.append(f"""
+  <h3 class="section-title">{sec} checks</h3>
+  <table class="checks" data-section="{sec}">
+    <thead><tr><th>Test</th><th>Success criteria</th><th>Test code</th>
+      <th>Match</th><th>Expected</th><th>Actual</th><th>Result</th></tr></thead>
+    <tbody>{rows}</tbody>
+  </table>
+  <p class="no-match" data-section="{sec}">No {sec} checks match the filters.</p>""")
 
     return f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>UI Test Report</title><style>{REPORT_CSS}</style></head>
+<html><head><meta charset="utf-8"><title>Regression Test Report</title><style>{REPORT_CSS}</style></head>
 <body>
-  <h1>UI Test Report <span class="badge {overall_cls}">{overall}</span></h1>
+  <h1>Regression Test Report <span class="badge {overall_cls}">{overall}</span></h1>
 
   <h2>1. Environment</h2>
   <table class="env">{env_rows}</table>
 
   <h2>2. Summary</h2>
-  <div class="cards">
-    <div class="card"><div class="big">{len(results)}</div>tests
-      <div class="sub">{counts(t_passed, t_failed, t_skipped)}</div></div>
-    <div class="card"><div class="big">{len(ALL_CHECKS)}</div>checks
-      <div class="sub">{counts(c_passed, c_failed, c_skipped)}</div></div>
-    <div class="card"><div class="big">{_fmt_time(duration)}</div>total run time</div>
-  </div>
+  <p class="total">{len(TEST_RESULTS)} tests &middot; {len(ALL_CHECKS)} checks &middot;
+     total run time <b>{_fmt_time(duration)}</b></p>
+  {"".join(summary_blocks)}
 
   <h2>3. Filters</h2>
   <div class="filters">
@@ -293,11 +349,7 @@ def _build_html(duration):
   </div>
 
   <h2>4. All checks</h2>
-  <table class="checks">
-    <thead><tr><th>Test</th><th>Success criteria</th><th>Test code</th>
-      <th>Match</th><th>Expected</th><th>Actual</th><th>Result</th></tr></thead>
-    <tbody>{"".join(rows)}</tbody>
-  </table>
+  {"".join(tables)}
   <script>{REPORT_JS}</script>
 </body></html>"""
 
@@ -329,6 +381,12 @@ REPORT_CSS = """
   .filters select, #f-text { padding: 6px 8px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; }
   #f-count { color: #6b7280; font-size: 13px; margin-left: auto; }
   .res { font-weight: 700; text-align: center; }
+  h3 { font-size: 15px; margin: 18px 0 8px; color: #1f2937; }
+  .total { font-size: 14px; color: #4b5563; margin: 0 0 4px; }
+  .summary-block { margin-bottom: 8px; }
+  .summary-block h3 .badge { font-size: 11px; padding: 2px 8px; }
+  .section-title { margin-top: 22px; padding-left: 8px; border-left: 4px solid #2563eb; }
+  .no-match { display: none; color: #9ca3af; font-size: 13px; margin: 6px 0 0; }
 """
 
 REPORT_JS = """
@@ -346,6 +404,12 @@ REPORT_JS = """
       if (ok) shown++;
     });
     document.getElementById('f-count').textContent = 'Showing ' + shown + ' of ' + rows.length + ' checks';
+    // Per section: hide the table when nothing in it matches, and say so
+    document.querySelectorAll('table.checks').forEach(t => {
+      const visible = [...t.querySelectorAll('tbody tr')].some(r => r.style.display !== 'none');
+      t.style.display = visible ? '' : 'none';
+      document.querySelector('.no-match[data-section="' + t.dataset.section + '"]').style.display = visible ? 'none' : 'block';
+    });
   }
   document.querySelectorAll('.f-status, #f-test').forEach(e => e.addEventListener('change', applyFilters));
   document.getElementById('f-text').addEventListener('input', applyFilters);

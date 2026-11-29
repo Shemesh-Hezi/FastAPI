@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import secrets
 from datetime import datetime
@@ -5,7 +7,7 @@ from html import escape
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response as RawResponse
 from pydantic import BaseModel, Field, field_validator
 
 app = FastAPI()
@@ -226,6 +228,12 @@ STYLE = """
           background: #2563eb; color: white; }                                       /* pencil */
   .edit:hover { background: #1d4ed8; }
 
+  /* --- Download CSV button (under the list) --- */
+  .csv-row { display: flex; justify-content: flex-end; margin: -12px 0 8px; }
+  .btn.csv { display: inline-flex; align-items: center; gap: 8px; background: #16a34a; }
+  .btn.csv:hover { background: #15803d; }
+  .btn.csv svg { width: 20px; height: 20px; flex-shrink: 0; }
+
   /* --- "Are you sure?" dialog --- */
   .overlay { position: fixed; inset: 0; background: rgba(17, 24, 39, 0.45);
              display: none; align-items: center; justify-content: center; z-index: 10; }
@@ -423,6 +431,15 @@ def logout(request: Request, response: Response):
     return {"logged_out": True}
 
 
+# A small "CSV file" icon (a page with a folded corner and the letters CSV)
+CSV_ICON = """<svg viewBox="0 0 24 24" aria-hidden="true">
+  <path d="M6 2h8l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z" fill="white" opacity="0.95"/>
+  <path d="M14 2v5h5" fill="none" stroke="#16a34a" stroke-width="1.2"/>
+  <text x="11.5" y="17.5" font-size="6.2" font-weight="700" text-anchor="middle"
+        font-family="Arial, sans-serif" fill="#16a34a">CSV</text>
+</svg>"""
+
+
 # ---------------------------------------------------------------------------
 # Screen 1: main screen - the device list
 # ---------------------------------------------------------------------------
@@ -499,6 +516,11 @@ def root(request: Request):
         <span class="spacer"></span>
       </div>
       <ul>{list_html}</ul>
+      <div class="csv-row">
+        <a class="btn csv" id="downloadCsvBtn" href="/items.csv" download title="Download CSV">
+          {CSV_ICON}<span>CSV</span>
+        </a>
+      </div>
       <div class="server-error" id="msg"></div>
       <div class="links">
         <a href="/items">View JSON</a> | <a href="/docs">API docs</a>
@@ -737,6 +759,26 @@ def edit_device_page(item_id: int, request: Request, source: str = Query("view",
 @app.get("/items")
 def list_items(user: str = Depends(require_login)):
     return items
+
+
+CSV_HEADER = ["Device Name", "Date Added", "Details"]
+
+
+@app.get("/items.csv")
+def download_csv(user: str = Depends(require_login)):
+    """All devices as a CSV file:  Device Name, Date Added, Details"""
+    out = io.StringIO()
+    writer = csv.writer(out)          # handles commas, quotes and new lines inside values
+    writer.writerow(CSV_HEADER)
+    for d in items:
+        writer.writerow([d["name"], d["date_added"], d["details"]])
+    filename = f"devices_{datetime.now():%Y-%m-%d}.csv"
+    # "\ufeff" (BOM) at the start tells Excel the file is UTF-8, so Hebrew etc. show correctly
+    return RawResponse(
+        content="\ufeff" + out.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/items/{item_id}")
